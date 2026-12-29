@@ -20,11 +20,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-# Keep test runnable when optional LLM deps are missing
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    sys.modules["litellm"] = MagicMock()
 
 from src.agent.orchestrator import _extract_stock_code, _COMMON_WORDS, AgentOrchestrator
 from src.agent.protocols import (
@@ -1145,7 +1140,7 @@ class TestOrchestratorModes(unittest.TestCase):
         ctx.meta["skills_requested"] = [
             "bull_trend",
             "hot_theme",
-            "fund_flow",
+            "volume_breakout",
             "chan_theory",
         ]
 
@@ -1153,7 +1148,7 @@ class TestOrchestratorModes(unittest.TestCase):
 
         self.assertEqual(
             [agent.skill_id for agent in agents],
-            ["bull_trend", "hot_theme", "fund_flow", "chan_theory"],
+            ["bull_trend", "hot_theme", "volume_breakout", "chan_theory"],
         )
 
     def test_build_context_keeps_market_phase_context_in_meta_not_data(self):
@@ -2825,6 +2820,54 @@ class TestEventMonitorConfigIntegration(unittest.TestCase):
         self.assertEqual(len(monitor.rules), 1)
         self.assertEqual(monitor.rules[0].stock_code, "000858")
 
+    def test_legacy_rule_validation_rejects_non_finite_and_boolean_thresholds(self):
+        from src.agent.events import validate_event_alert_rule
+
+        cases = [
+            {"stock_code": "600519", "alert_type": "price_cross", "direction": "above", "price": "NaN"},
+            {"stock_code": "600519", "alert_type": "price_cross", "direction": "above", "price": "Infinity"},
+            {"stock_code": "600519", "alert_type": "price_cross", "direction": "above", "price": True},
+            {"stock_code": "600519", "alert_type": "price_change_percent", "direction": "up", "change_pct": "Infinity"},
+            {"stock_code": "600519", "alert_type": "volume_spike", "multiplier": "NaN"},
+        ]
+        for rule in cases:
+            with self.subTest(rule=rule):
+                with self.assertRaises(ValueError):
+                    validate_event_alert_rule(rule)
+
+    def test_legacy_ttl_keeps_existing_validation_behavior(self):
+        from src.agent.events import validate_event_alert_rule
+
+        # Existing legacy loader accepted an infinite TTL expression here.
+        validate_event_alert_rule({
+            "stock_code": "600519", "alert_type": "price_cross", "direction": "above",
+            "price": 10, "ttl_hours": "Infinity",
+        })
+        for bad_ttl in (0, -1, "not-a-number"):
+            with self.subTest(ttl_hours=bad_ttl):
+                with self.assertRaises(ValueError):
+                    validate_event_alert_rule({
+                        "stock_code": "600519", "alert_type": "price_cross", "direction": "above",
+                        "price": 10, "ttl_hours": bad_ttl,
+                    })
+
+    def test_build_event_monitor_skips_non_finite_legacy_rule(self):
+        from src.agent.events import build_event_monitor_from_config
+
+        config = SimpleNamespace(
+            agent_event_monitor_enabled=True,
+            agent_event_alert_rules_json=(
+                '[{"stock_code":"600519","alert_type":"price_cross","direction":"above","price":"Infinity"},'
+                '{"stock_code":"000858","alert_type":"price_cross","direction":"above","price":120}]'
+            ),
+        )
+
+        with patch("src.notification.NotificationService", return_value=MagicMock()):
+            monitor = build_event_monitor_from_config(config=config)
+
+        self.assertIsNotNone(monitor)
+        self.assertEqual([rule.stock_code for rule in monitor.rules], ["000858"])
+
 
 # ============================================================
 # AgentMemory
@@ -2870,6 +2913,41 @@ class TestAgentMemory(unittest.TestCase):
         self.assertEqual(len(history), 1)
         self.assertEqual(history[0].signal, "buy")
         self.assertEqual(history[0].price_at_analysis, 1880.0)
+
+    def test_calibration_stays_neutral_when_avg_confidence_missing(self):
+        from src.agent.memory import AgentMemory
+
+        fake_service = MagicMock()
+        fake_service.get_stock_summary.return_value = {
+            "total_evaluations": 30,
+            "win_rate": 0.72,
+            "direction_accuracy": 0.75,
+        }
+        with patch("src.services.backtest_service.BacktestService", return_value=fake_service):
+            mem = AgentMemory(enabled=True, min_samples=10)
+            cal = mem.get_calibration("technical", stock_code="600519")
+
+        self.assertFalse(cal.calibrated)
+        self.assertAlmostEqual(cal.calibration_factor, 1.0)
+        self.assertAlmostEqual(cal.avg_confidence, 0.5)
+
+    def test_calibration_uses_real_avg_confidence_when_present(self):
+        from src.agent.memory import AgentMemory
+
+        fake_service = MagicMock()
+        fake_service.get_skill_summary.return_value = {
+            "total_evaluations": 30,
+            "win_rate": 0.64,
+            "direction_accuracy": 0.70,
+            "avg_confidence": 0.80,
+        }
+        with patch("src.services.backtest_service.BacktestService", return_value=fake_service):
+            mem = AgentMemory(enabled=True, min_samples=10)
+            cal = mem.get_calibration("technical", skill_id="bull_trend")
+
+        self.assertTrue(cal.calibrated)
+        self.assertAlmostEqual(cal.avg_confidence, 0.80)
+        self.assertAlmostEqual(cal.calibration_factor, 0.80)
 
 
 class TestBaseAgentMemoryIntegration(unittest.TestCase):
